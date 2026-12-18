@@ -16,7 +16,15 @@ from src.data.errors import (
     RateLimitError,
     UnsupportedDataError,
 )
-from src.data.models import CompanyProfile, NewsArticle, PriceBar
+from src.data.models import (
+    CompanyProfile,
+    FundamentalMetric,
+    FundamentalObservation,
+    FundamentalPeriod,
+    FundamentalsReport,
+    NewsArticle,
+    PriceBar,
+)
 from src.data.retry import retry_with_backoff
 
 
@@ -32,6 +40,7 @@ class AlphaVantageProvider(FinancialDataProvider):
             DataCapability.COMPANY_PROFILE,
             DataCapability.PRICE_HISTORY,
             DataCapability.NEWS,
+            DataCapability.FUNDAMENTALS,
         }
 
     def __init__(self) -> None:
@@ -280,6 +289,171 @@ class AlphaVantageProvider(FinancialDataProvider):
             )
 
         return prices
+
+    @staticmethod
+    def _normalize_fundamental_statement(
+        records: list[dict],
+        period: FundamentalPeriod,
+        metric_mapping: dict[str, FundamentalMetric],
+        currency: str | None,
+    ) -> list[FundamentalObservation]:
+        observations = []
+
+        for record in records:
+            fiscal_date = record.get("fiscalDateEnding")
+            if not fiscal_date:
+                continue
+
+            try:
+                period_end = date.fromisoformat(fiscal_date)
+            except (TypeError, ValueError):
+                continue
+
+            fiscal_year = period_end.year
+            fiscal_quarter = None  # Do not infer fiscal quarters from calendar months.
+
+            for provider_name, metric in metric_mapping.items():
+                raw_value = record.get(provider_name)
+                if raw_value in (None, "", "None", "null"):
+                    continue
+
+                try:
+                    value = Decimal(str(raw_value))
+                except Exception:
+                    continue
+
+                if not value.is_finite():
+                    continue
+
+                observations.append(
+                    FundamentalObservation(
+                        metric=metric,
+                        value=value,
+                        period=period,
+                        fiscal_year=fiscal_year,
+                        fiscal_quarter=fiscal_quarter,
+                        period_end=period_end,
+                        currency=currency,
+                        unit=None,
+                        provider_metric_name=provider_name,
+                    )
+                )
+
+        return observations
+
+    def get_fundamentals(self, symbol: str) -> FundamentalsReport:
+        """Fetch and normalize Alpha Vantage company fundamentals."""
+
+        normalized_symbol = self._normalize_symbol(symbol)
+        retrieved_at = datetime.now(UTC)
+
+        income_mapping = {
+            "totalRevenue": FundamentalMetric.REVENUE,
+            "grossProfit": FundamentalMetric.GROSS_PROFIT,
+            "operatingIncome": FundamentalMetric.OPERATING_INCOME,
+            "netIncome": FundamentalMetric.NET_INCOME,
+            "reportedEPS": FundamentalMetric.EPS,
+        }
+
+        balance_mapping = {
+            "totalAssets": FundamentalMetric.TOTAL_ASSETS,
+            "totalLiabilities": FundamentalMetric.TOTAL_LIABILITIES,
+            "totalShareholderEquity": FundamentalMetric.TOTAL_EQUITY,
+            "cashAndCashEquivalentsAtCarryingValue": (
+                FundamentalMetric.CASH_AND_EQUIVALENTS
+            ),
+            "shortLongTermDebtTotal": FundamentalMetric.TOTAL_DEBT,
+        }
+
+        cash_flow_mapping = {
+            "operatingCashflow": FundamentalMetric.OPERATING_CASH_FLOW,
+            "capitalExpenditures": FundamentalMetric.CAPITAL_EXPENDITURE,
+            "freeCashFlow": FundamentalMetric.FREE_CASH_FLOW,
+        }
+
+        overview = self._request(
+            {"function": "OVERVIEW", "symbol": normalized_symbol}
+        )
+
+        if not overview or not overview.get("Symbol"):
+            raise UnsupportedDataError(
+                f"Alpha Vantage returned no company overview for {symbol}"
+            )
+
+        currency = overview.get("Currency")
+        observations = []
+
+        statement_requests = (
+            ("INCOME_STATEMENT", income_mapping),
+            ("BALANCE_SHEET", balance_mapping),
+            ("CASH_FLOW", cash_flow_mapping),
+        )
+
+        for function, mapping in statement_requests:
+            payload = self._request(
+                {"function": function, "symbol": normalized_symbol}
+            )
+
+            observations.extend(
+                self._normalize_fundamental_statement(
+                    payload.get("annualReports", []),
+                    FundamentalPeriod.ANNUAL,
+                    mapping,
+                    payload.get("reportedCurrency") or currency,
+                )
+            )
+
+            observations.extend(
+                self._normalize_fundamental_statement(
+                    payload.get("quarterlyReports", []),
+                    FundamentalPeriod.QUARTERLY,
+                    mapping,
+                    currency,
+                )
+            )
+
+        overview_mapping = {
+            "PERatio": FundamentalMetric.PE_RATIO,
+            "PriceToBookRatio": FundamentalMetric.PB_RATIO,
+            "ReturnOnEquityTTM": FundamentalMetric.ROE,
+            "ReturnOnCapitalEmployedTTM": FundamentalMetric.ROCE,
+            "DebtToEquityRatio": FundamentalMetric.DEBT_TO_EQUITY,
+            "GrossProfitTTM": FundamentalMetric.GROSS_PROFIT,
+            "OperatingMarginTTM": FundamentalMetric.OPERATING_MARGIN,
+            "ProfitMargin": FundamentalMetric.NET_MARGIN,
+        }
+
+        for provider_name, metric in overview_mapping.items():
+            raw_value = overview.get(provider_name)
+            if raw_value in (None, "", "None", "null", "N/A"):
+                continue
+
+            try:
+                value = Decimal(str(raw_value))
+            except Exception:
+                continue
+
+            if not value.is_finite():
+                continue
+
+            observations.append(
+                FundamentalObservation(
+                    metric=metric,
+                    value=value,
+                    period=FundamentalPeriod.TTM,
+                    fiscal_year=retrieved_at.year,
+                    currency=currency,
+                    unit=None,
+                    provider_metric_name=provider_name,
+                )
+            )
+
+        return FundamentalsReport(
+            symbol=symbol,
+            observations=observations,
+            retrieved_at=retrieved_at,
+            provider="alpha_vantage",
+        )
 
     def get_news(
         self,

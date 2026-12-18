@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
@@ -11,7 +13,13 @@ from src.data.errors import (
     TemporaryProviderError,
     UnsupportedDataError,
 )
-from src.data.models import CompanyProfile
+from src.data.models import (
+    CompanyProfile,
+    FundamentalMetric,
+    FundamentalObservation,
+    FundamentalPeriod,
+    FundamentalsReport,
+)
 from src.data.service import (
     DataService,
     _rank_company_search_results,
@@ -570,3 +578,96 @@ def test_ordinary_invalid_request_is_not_fallback_eligible():
     error = ProviderInvalidRequestError("Invalid symbol")
 
     assert not is_fallback_eligible(error)
+
+
+def _fundamentals_report(symbol="RELIANCE", provider="fake-provider"):
+    return FundamentalsReport(
+        symbol=symbol,
+        provider=provider,
+        retrieved_at=datetime.now(UTC),
+        observations=[
+            FundamentalObservation(
+                metric=FundamentalMetric.REVENUE,
+                value=Decimal("1000"),
+                period=FundamentalPeriod.ANNUAL,
+                fiscal_year=2026,
+                currency="INR",
+                unit="crore",
+            )
+        ],
+    )
+
+
+def test_fundamentals_provider_selection():
+    class FakeProvider:
+        @property
+        def capabilities(self):
+            return {DataCapability.FUNDAMENTALS}
+
+        def get_fundamentals(self, symbol):
+            return _fundamentals_report(symbol=symbol)
+
+    service = DataService(FakeProvider())
+
+    result = service.get_fundamentals("RELIANCE")
+
+    assert result.symbol == "RELIANCE"
+    assert result.observations[0].metric == FundamentalMetric.REVENUE
+
+
+def test_fundamentals_provider_fallback():
+    class PrimaryProvider:
+        @property
+        def capabilities(self):
+            return {DataCapability.FUNDAMENTALS}
+
+        def get_fundamentals(self, symbol):
+            raise TemporaryProviderError("primary unavailable")
+
+    class FallbackProvider:
+        @property
+        def capabilities(self):
+            return {DataCapability.FUNDAMENTALS}
+
+        def get_fundamentals(self, symbol):
+            return _fundamentals_report(
+                symbol=symbol,
+                provider="fallback-provider",
+            )
+
+    service = DataService(
+        PrimaryProvider(),
+        fallback_providers=[FallbackProvider()],
+    )
+
+    result = service.get_fundamentals("RELIANCE")
+
+    assert result.provider == "fallback-provider"
+    assert service.last_request_metrics.fallback_used is True
+
+
+def test_fundamentals_raises_when_no_provider_supports_capability():
+    class FakeProvider:
+        @property
+        def capabilities(self):
+            return {DataCapability.COMPANY_PROFILE}
+
+    service = DataService(FakeProvider())
+
+    with pytest.raises(RuntimeError, match="No configured provider"):
+        service.get_fundamentals("RELIANCE")
+
+
+def test_fundamentals_rejects_mismatched_symbol():
+    class FakeProvider:
+        @property
+        def capabilities(self):
+            return {DataCapability.FUNDAMENTALS}
+
+        def get_fundamentals(self, symbol):
+            return _fundamentals_report(symbol="TCS")
+
+    service = DataService(FakeProvider())
+
+    with pytest.raises(ValueError, match="different symbol"):
+        service.get_fundamentals("RELIANCE")

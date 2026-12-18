@@ -36,12 +36,51 @@ type PriceQualityFinding = {
   source: string | null;
 };
 
+type PriceDiscrepancy = {
+  date: string;
+  metric: string;
+  source_a: string;
+  value_a: number | string;
+  source_b: string;
+  value_b: number | string;
+  difference: number | string;
+  pct_difference: number;
+  threshold_pct: number;
+  message: string;
+};
+
+type SourceReliability = {
+  source: string;
+  observation_count: number;
+  distinct_dates: number;
+  coverage_pct: number | null;
+  agreement_rate_pct: number | null;
+  error_count: number;
+  warning_count: number;
+  reliability_score: number | null;
+  evidence_sufficiency: "high" | "moderate" | "low" | "insufficient";
+  latest_retrieved_at: string | null;
+  latest_data_age_hours: number | null;
+};
+
+type UnsupportedCheck = {
+  check: string;
+  status: "unsupported" | "insufficient_evidence";
+  reason: string;
+};
+
 type PriceQuality = {
   symbol: string;
   exchange: string | null;
   start: string;
   end: string;
-  status: "healthy" | "warning" | "error" | "no_data";
+  status:
+    | "healthy"
+    | "warning"
+    | "error"
+    | "poor"
+    | "insufficient_data"
+    | "no_data";
   observation_count: number;
   distinct_dates: number;
   expected_sessions: number | null;
@@ -50,6 +89,54 @@ type PriceQuality = {
   latest_retrieved_at: string | null;
   latest_data_age_hours: number | null;
   findings: PriceQualityFinding[];
+  quality_score?: number | null;
+  quality_status?:
+    | "healthy"
+    | "warning"
+    | "poor"
+    | "error"
+    | "insufficient_data"
+    | "no_data";
+  evidence_sufficiency?: "high" | "moderate" | "low" | "insufficient";
+  completeness_pct?: number | null;
+  freshness_target_hours?: number;
+  discrepancies?: PriceDiscrepancy[];
+  source_reliability?: SourceReliability[];
+  unsupported_checks?: UnsupportedCheck[];
+  independent_provider_verification?: boolean;
+  independent_verification_note?: string | null;
+};
+
+type ProviderFailure = {
+  provider: string | null;
+  start: string;
+  end: string;
+  error: string;
+};
+
+type HistoricalRecoveryReport = {
+  symbol: string;
+  exchange: string | null;
+  start: string;
+  end: string;
+  status:
+    | "success"
+    | "partial"
+    | "failed"
+    | "already_covered"
+    | "unsupported_calendar";
+  expected_sessions: number;
+  previously_covered_sessions: number;
+  newly_recovered_sessions: number;
+  remaining_missing_sessions: number;
+  failed_sessions: number;
+  calendar_available: boolean;
+  calendar_status: string | null;
+  recovered_dates: string[];
+  remaining_dates: string[];
+  failed_dates: string[];
+  provider_failures: ProviderFailure[];
+  message: string | null;
 };
 
 type InstrumentSearchResult = MarketProfile;
@@ -121,6 +208,10 @@ export default function MarketTerminalPage() {
   const [quality, setQuality] = useState<PriceQuality | null>(null);
   const [qualityLoading, setQualityLoading] = useState(false);
   const [qualityError, setQualityError] = useState("");
+  const [recovering, setRecovering] = useState(false);
+  const [recoveryReport, setRecoveryReport] =
+    useState<HistoricalRecoveryReport | null>(null);
+  const [recoveryError, setRecoveryError] = useState("");
   const [mode, setMode] = useState<"candles" | "line">("candles");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -181,6 +272,8 @@ export default function MarketTerminalPage() {
     setSearchResults([]);
     setSearchError("");
     setHasSearched(false);
+    setRecoveryReport(null);
+    setRecoveryError("");
     setSymbol(instrument.symbol);
   }
 
@@ -303,12 +396,64 @@ export default function MarketTerminalPage() {
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    setRecoveryReport(null);
+    setRecoveryError("");
     setSymbol(symbolInput.trim());
   }
 
   function chooseRange(months: number) {
+    setRecoveryReport(null);
+    setRecoveryError("");
     setStart(dateMonthsAgo(months));
     setEnd(isoDate(new Date()));
+  }
+
+  async function handleRecover() {
+    if (!symbol.trim()) {
+      setRecoveryError("Enter a market symbol.");
+      return;
+    }
+    if (!start || !end || start > end) {
+      setRecoveryError(
+        "Choose a valid date range. Start must not be after end.",
+      );
+      return;
+    }
+
+    setRecovering(true);
+    setRecoveryError("");
+
+    try {
+      const encodedSymbol = encodeURIComponent(symbol.trim());
+      const response = await fetch(`${API_URL}/${encodedSymbol}/recover`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ start, end }),
+      });
+
+      const payload = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        throw new Error(
+          payload?.detail ?? `Historical recovery failed (${response.status}).`,
+        );
+      }
+
+      const report = payload as HistoricalRecoveryReport;
+      setRecoveryReport(report);
+
+      if (report.newly_recovered_sessions > 0) {
+        await loadMarket();
+      }
+    } catch (err) {
+      setRecoveryError(
+        err instanceof Error
+          ? err.message
+          : "Unable to complete historical data recovery.",
+      );
+    } finally {
+      setRecovering(false);
+    }
   }
 
   return (
@@ -612,22 +757,241 @@ export default function MarketTerminalPage() {
                       date range.
                     </p>
                   </div>
-                  {quality && (
-                    <span
-                      className={`w-fit rounded-full px-3 py-1 text-[11px] font-medium ${
-                        quality.status === "healthy"
-                          ? "bg-[#e8f0eb] text-[#416650]"
-                          : quality.status === "error"
-                            ? "bg-red-50 text-red-700"
-                            : quality.status === "warning"
-                              ? "bg-amber-50 text-amber-800"
-                              : "bg-black/[0.06] text-black/50"
-                      }`}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {quality && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {quality.quality_score != null && (
+                          <span className="flex items-center gap-1 rounded-full bg-black/[0.05] px-2.5 py-1 text-[11px] font-semibold tabular-nums text-black/80">
+                            Score: {quality.quality_score}/100
+                          </span>
+                        )}
+                        <span
+                          className={`w-fit rounded-full px-3 py-1 text-[11px] font-medium ${
+                            quality.status === "healthy"
+                              ? "bg-[#e8f0eb] text-[#416650]"
+                              : quality.status === "error" ||
+                                  quality.status === "poor"
+                                ? "bg-red-50 text-red-700"
+                                : quality.status === "warning"
+                                  ? "bg-amber-50 text-amber-800"
+                                  : "bg-black/[0.06] text-black/50"
+                          }`}
+                        >
+                          {quality.status.replace("_", " ")}
+                        </span>
+                        {quality.evidence_sufficiency && (
+                          <span className="rounded-full border border-black/10 px-2 py-0.5 text-[10px] font-medium text-black/50">
+                            {quality.evidence_sufficiency} evidence
+                          </span>
+                        )}
+                        {quality.independent_provider_verification ? (
+                          <span className="rounded-full bg-[#e8f0eb] px-2 py-0.5 text-[10px] font-medium text-[#416650]">
+                            Independently verified
+                          </span>
+                        ) : (
+                          <span className="rounded-full border border-black/10 bg-black/[0.02] px-2 py-0.5 text-[10px] font-medium text-black/50">
+                            Single provider (unverified)
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleRecover}
+                      disabled={recovering || loading || !profile}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#171717] px-3 py-1 text-[11px] font-medium text-white transition hover:bg-black/80 disabled:cursor-not-allowed disabled:opacity-40"
                     >
-                      {quality.status.replace("_", " ")}
-                    </span>
-                  )}
+                      {recovering ? (
+                        <>
+                          <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-blue-400" />
+                          <span>Recovering…</span>
+                        </>
+                      ) : (
+                        <span>Recover missing data</span>
+                      )}
+                    </button>
+                  </div>
                 </div>
+
+                {recovering && (
+                  <div className="mt-4 rounded-lg border border-black/[0.07] bg-white p-3.5 text-xs text-black/60">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-block h-2 w-2 animate-ping rounded-full bg-[#171717]" />
+                      <p className="font-medium text-[#171717]">
+                        Historical recovery in progress…
+                      </p>
+                    </div>
+                    <p className="mt-1 text-[11px] text-black/45">
+                      Scanning full range coverage, grouping contiguous missing
+                      sessions, and verifying persistence.
+                    </p>
+                  </div>
+                )}
+
+                {recoveryError && (
+                  <div
+                    role="status"
+                    className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3.5 text-xs text-red-800"
+                  >
+                    <p className="font-semibold">Recovery failed</p>
+                    <p className="mt-1 text-[11px] text-red-700">
+                      {recoveryError}
+                    </p>
+                  </div>
+                )}
+
+                {recoveryReport && (
+                  <div
+                    className={`mt-4 rounded-lg border p-4 text-xs ${
+                      recoveryReport.status === "success"
+                        ? "border-[#d1e3d6] bg-[#f4f8f5]"
+                        : recoveryReport.status === "partial"
+                          ? "border-amber-200 bg-amber-50/60"
+                          : recoveryReport.status === "failed"
+                            ? "border-red-200 bg-red-50/60"
+                            : "border-black/[0.08] bg-white"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                            recoveryReport.status === "success"
+                              ? "bg-[#e8f0eb] text-[#416650]"
+                              : recoveryReport.status === "partial"
+                                ? "bg-amber-100 text-amber-900"
+                                : recoveryReport.status === "failed"
+                                  ? "bg-red-100 text-red-800"
+                                  : "bg-black/[0.06] text-black/60"
+                          }`}
+                        >
+                          {recoveryReport.status.replace("_", " ")}
+                        </span>
+                        <span className="font-medium text-black/80">
+                          Historical Recovery Report
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-black/45">
+                        {recoveryReport.message}
+                      </span>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-2 gap-3 border-t border-black/[0.06] pt-3 sm:grid-cols-5">
+                      <div>
+                        <p className="text-[10px] text-black/40">Expected</p>
+                        <p className="mt-0.5 text-base font-semibold tabular-nums">
+                          {recoveryReport.expected_sessions}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-black/40">
+                          Previously covered
+                        </p>
+                        <p className="mt-0.5 text-base font-semibold tabular-nums">
+                          {recoveryReport.previously_covered_sessions}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-black/40">
+                          Newly recovered
+                        </p>
+                        <p className="mt-0.5 text-base font-semibold tabular-nums text-emerald-700">
+                          {recoveryReport.newly_recovered_sessions}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-black/40">
+                          Remaining missing
+                        </p>
+                        <p className="mt-0.5 text-base font-semibold tabular-nums text-amber-800">
+                          {recoveryReport.remaining_missing_sessions}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-black/40">Failed</p>
+                        <p className="mt-0.5 text-base font-semibold tabular-nums text-red-700">
+                          {recoveryReport.failed_sessions}
+                        </p>
+                      </div>
+                    </div>
+
+                    {recoveryReport.recovered_dates.length > 0 && (
+                      <div className="mt-3 border-t border-black/[0.06] pt-2.5">
+                        <p className="text-[11px] font-medium text-[#416650]">
+                          Recovered sessions (
+                          {recoveryReport.recovered_dates.length}):
+                        </p>
+                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          {recoveryReport.recovered_dates.map((d) => (
+                            <span
+                              key={d}
+                              className="rounded bg-[#e8f0eb] px-1.5 py-0.5 font-mono text-[10px] text-[#416650]"
+                            >
+                              {formatDate(d)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {recoveryReport.remaining_dates.length > 0 && (
+                      <div className="mt-3 border-t border-black/[0.06] pt-2.5">
+                        <p className="text-[11px] font-medium text-amber-900">
+                          Remaining missing sessions (
+                          {recoveryReport.remaining_dates.length}):
+                        </p>
+                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          {recoveryReport.remaining_dates.map((d) => (
+                            <span
+                              key={d}
+                              className="rounded bg-amber-100/70 px-1.5 py-0.5 font-mono text-[10px] text-amber-900"
+                            >
+                              {formatDate(d)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {recoveryReport.failed_dates.length > 0 && (
+                      <div className="mt-3 border-t border-black/[0.06] pt-2.5">
+                        <p className="text-[11px] font-medium text-red-800">
+                          Failed sessions ({recoveryReport.failed_dates.length}
+                          ):
+                        </p>
+                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          {recoveryReport.failed_dates.map((d) => (
+                            <span
+                              key={d}
+                              className="rounded bg-red-100 px-1.5 py-0.5 font-mono text-[10px] text-red-800"
+                            >
+                              {formatDate(d)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {recoveryReport.provider_failures.length > 0 && (
+                      <div className="mt-3 border-t border-black/[0.06] pt-2.5">
+                        <p className="text-[11px] font-medium text-red-800">
+                          Provider errors:
+                        </p>
+                        <ul className="mt-1 space-y-1">
+                          {recoveryReport.provider_failures.map((pf, idx) => (
+                            <li key={idx} className="text-[10px] text-red-700">
+                              <span className="font-semibold">
+                                {pf.provider || "Provider"}
+                              </span>{" "}
+                              ({formatDate(pf.start)} – {formatDate(pf.end)}
+                              ): {pf.error}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {qualityLoading ? (
                   <p className="mt-5 text-xs text-black/45">
@@ -639,43 +1003,56 @@ export default function MarketTerminalPage() {
                   </p>
                 ) : quality ? (
                   <>
-                    <div className="mt-5 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-                      <div>
-                        <p className="text-[10px] text-black/40">
-                          Observations
+                    {/* Metrics grid */}
+                    <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                      <div className="rounded-lg border border-black/[0.05] bg-white p-3">
+                        <p className="text-[10px] text-black/40">Quality score</p>
+                        <p className="mt-1 text-lg font-semibold tabular-nums">
+                          {quality.quality_score != null ? (
+                            <span>
+                              {quality.quality_score}
+                              <span className="text-xs font-normal text-black/40">
+                                /100
+                              </span>
+                            </span>
+                          ) : (
+                            "—"
+                          )}
                         </p>
+                      </div>
+                      <div className="rounded-lg border border-black/[0.05] bg-white p-3">
+                        <p className="text-[10px] text-black/40">Completeness</p>
+                        <p className="mt-1 text-lg font-semibold tabular-nums">
+                          {quality.completeness_pct != null
+                            ? `${quality.completeness_pct}%`
+                            : "—"}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-black/[0.05] bg-white p-3">
+                        <p className="text-[10px] text-black/40">Distinct dates</p>
+                        <p className="mt-1 text-lg font-semibold tabular-nums">
+                          {quality.distinct_dates}
+                          {quality.expected_sessions != null && (
+                            <span className="text-xs font-normal text-black/40">
+                              {" "}/ {quality.expected_sessions}
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-black/[0.05] bg-white p-3">
+                        <p className="text-[10px] text-black/40">Missing sessions</p>
+                        <p className="mt-1 text-lg font-semibold tabular-nums text-amber-800">
+                          {quality.missing_sessions ?? "—"}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-black/[0.05] bg-white p-3">
+                        <p className="text-[10px] text-black/40">Observations</p>
                         <p className="mt-1 text-lg font-semibold tabular-nums">
                           {quality.observation_count}
                         </p>
                       </div>
-                      <div>
-                        <p className="text-[10px] text-black/40">
-                          Distinct dates
-                        </p>
-                        <p className="mt-1 text-lg font-semibold tabular-nums">
-                          {quality.distinct_dates}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[10px] text-black/40">
-                          Expected sessions
-                        </p>
-                        <p className="mt-1 text-lg font-semibold tabular-nums">
-                          {quality.expected_sessions ?? "—"}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[10px] text-black/40">
-                          Missing sessions
-                        </p>
-                        <p className="mt-1 text-lg font-semibold tabular-nums">
-                          {quality.missing_sessions ?? "—"}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[10px] text-black/40">
-                          Data age
-                        </p>
+                      <div className="rounded-lg border border-black/[0.05] bg-white p-3">
+                        <p className="text-[10px] text-black/40">Data age</p>
                         <p className="mt-1 text-lg font-semibold tabular-nums">
                           {quality.latest_data_age_hours == null
                             ? "—"
@@ -684,12 +1061,13 @@ export default function MarketTerminalPage() {
                       </div>
                     </div>
 
-                    <div className="mt-5 grid gap-2 border-t border-black/[0.07] pt-4 text-xs sm:grid-cols-2">
+                    {/* Metadata & Status info */}
+                    <div className="mt-4 grid gap-2 border-t border-black/[0.07] pt-3 text-xs sm:grid-cols-2">
                       <p className="text-black/55">
                         <span className="text-black/35">Exchange calendar: </span>
                         {quality.calendar_available
-                          ? "Available"
-                          : "Unavailable"}
+                          ? "Verified calendar"
+                          : "Unavailable (unsupported range)"}
                       </p>
                       <p className="text-black/55">
                         <span className="text-black/35">Latest retrieval: </span>
@@ -699,6 +1077,168 @@ export default function MarketTerminalPage() {
                       </p>
                     </div>
 
+                    {/* Source Reliability Breakdown */}
+                    {quality.source_reliability &&
+                      quality.source_reliability.length > 0 && (
+                        <div className="mt-5 border-t border-black/[0.07] pt-4">
+                          <h4 className="text-xs font-semibold">
+                            Provider reliability assessment
+                          </h4>
+                          <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                            {quality.source_reliability.map((src) => (
+                              <div
+                                key={src.source}
+                                className="rounded-lg border border-black/[0.06] bg-white p-3.5 text-xs"
+                              >
+                                <div className="flex items-center justify-between">
+                                  <span className="font-semibold text-black/80">
+                                    {src.source}
+                                  </span>
+                                  {src.reliability_score != null ? (
+                                    <span className="rounded bg-black/[0.05] px-2 py-0.5 font-mono text-[11px] font-semibold text-black/80">
+                                      {src.reliability_score}/100
+                                    </span>
+                                  ) : (
+                                    <span className="text-[10px] text-black/40">
+                                      —
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px]">
+                                  <div>
+                                    <p className="text-black/40">Coverage</p>
+                                    <p className="font-medium text-black/75">
+                                      {src.coverage_pct != null
+                                        ? `${src.coverage_pct}%`
+                                        : `${src.distinct_dates} days`}
+                                    </p>
+                                  </div>
+                                  <div>
+                                    <p className="text-black/40">Agreement</p>
+                                    <p className="font-medium text-black/75">
+                                      {src.agreement_rate_pct != null
+                                        ? `${src.agreement_rate_pct}%`
+                                        : "Single source"}
+                                    </p>
+                                  </div>
+                                  <div>
+                                    <p className="text-black/40">
+                                      Errors / Warnings
+                                    </p>
+                                    <p className="font-medium text-black/75">
+                                      {src.error_count} err · {src.warning_count}{" "}
+                                      warn
+                                    </p>
+                                  </div>
+                                  <div>
+                                    <p className="text-black/40">Sufficiency</p>
+                                    <p className="font-medium capitalize text-black/75">
+                                      {src.evidence_sufficiency}
+                                    </p>
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                    {/* Cross-Provider Discrepancies */}
+                    {quality.discrepancies &&
+                      quality.discrepancies.length > 0 && (
+                        <div className="mt-5 border-t border-black/[0.07] pt-4">
+                          <div className="flex items-center justify-between gap-3">
+                            <h4 className="text-xs font-semibold text-amber-900">
+                              Cross-provider discrepancies
+                            </h4>
+                            <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-900">
+                              {quality.discrepancies.length} detected
+                            </span>
+                          </div>
+                          <div className="mt-3 overflow-x-auto rounded-lg border border-black/[0.06] bg-white">
+                            <table className="w-full text-left text-xs">
+                              <thead className="border-b border-black/[0.06] bg-black/[0.02] text-[10px] uppercase text-black/45">
+                                <tr>
+                                  <th className="px-3 py-2">Date</th>
+                                  <th className="px-3 py-2">Metric</th>
+                                  <th className="px-3 py-2">Sources</th>
+                                  <th className="px-3 py-2">Values</th>
+                                  <th className="px-3 py-2">Deviation</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-black/[0.04]">
+                                {quality.discrepancies
+                                  .slice(0, 10)
+                                  .map((disc, idx) => (
+                                    <tr
+                                      key={idx}
+                                      className="hover:bg-black/[0.01]"
+                                    >
+                                      <td className="px-3 py-2 font-mono text-[11px] text-black/70">
+                                        {formatDate(disc.date)}
+                                      </td>
+                                      <td className="px-3 py-2 font-medium capitalize text-black/80">
+                                        {disc.metric.replace("_", " ")}
+                                      </td>
+                                      <td className="px-3 py-2 text-black/60">
+                                        {disc.source_a} vs {disc.source_b}
+                                      </td>
+                                      <td className="px-3 py-2 tabular-nums text-black/70">
+                                        {String(disc.value_a)} /{" "}
+                                        {String(disc.value_b)}
+                                      </td>
+                                      <td className="px-3 py-2 font-mono text-[11px] font-medium text-amber-800">
+                                        {disc.pct_difference.toFixed(2)}%
+                                        <span className="text-[10px] text-black/35">
+                                          {" "}
+                                          (&gt;{disc.threshold_pct}%)
+                                        </span>
+                                      </td>
+                                    </tr>
+                                  ))}
+                              </tbody>
+                            </table>
+                            {quality.discrepancies.length > 10 && (
+                              <p className="p-2 text-center text-[11px] text-black/40">
+                                Showing 10 of {quality.discrepancies.length}{" "}
+                                discrepancies
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                    {/* Storage Model & Unsupported Checks Disclosures */}
+                    {quality.unsupported_checks &&
+                      quality.unsupported_checks.length > 0 && (
+                        <div className="mt-5 border-t border-black/[0.07] pt-4">
+                          <div className="rounded-lg border border-black/[0.07] bg-black/[0.02] p-3 text-xs text-black/60">
+                            <p className="font-medium text-black/75">
+                              Audit &amp; Methodology Disclosures
+                            </p>
+                            <ul className="mt-1.5 space-y-1 text-[11px]">
+                              {quality.unsupported_checks.map((uc, idx) => (
+                                <li
+                                  key={idx}
+                                  className="flex items-start gap-1.5"
+                                >
+                                  <span className="font-mono text-black/40">
+                                    •
+                                  </span>
+                                  <span>
+                                    <strong className="capitalize text-black/70">
+                                      {uc.check.replace(/_/g, " ")}:
+                                    </strong>{" "}
+                                    {uc.reason}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        </div>
+                      )}
+
+                    {/* Findings */}
                     <div className="mt-5 border-t border-black/[0.07] pt-4">
                       <div className="flex items-center justify-between gap-3">
                         <h4 className="text-xs font-semibold">
@@ -741,7 +1281,10 @@ export default function MarketTerminalPage() {
                               </p>
                               {(finding.date || finding.source) && (
                                 <p className="mt-2 text-[10px] text-black/40">
-                                  {[finding.date && formatDate(finding.date), finding.source]
+                                  {[
+                                    finding.date && formatDate(finding.date),
+                                    finding.source,
+                                  ]
                                     .filter(Boolean)
                                     .join(" · ")}
                                 </p>

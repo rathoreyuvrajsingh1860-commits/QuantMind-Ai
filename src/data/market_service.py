@@ -5,6 +5,7 @@ from src.data.errors import ProviderError
 from src.data.ingestion import ingest_price_history
 from src.data.models import CompanyProfile, PriceBar
 from src.data.quality import build_price_quality_report
+from src.data.recovery import HistoricalRecoveryReport, execute_recovery
 from src.data.service import DataService
 from src.data.trading_calendar import (
     UnsupportedTradingCalendarError,
@@ -51,6 +52,33 @@ class MarketService:
             end,
             rows,
         )
+
+    def recover_price_history(
+        self,
+        symbol: str,
+        start: date,
+        end: date,
+    ) -> HistoricalRecoveryReport:
+        """Recover missing historical market data sessions with persistence verification."""
+        profile = self.get_profile(symbol)
+        return execute_recovery(
+            self.data_service,
+            self.repository,
+            profile.symbol,
+            profile.exchange,
+            start,
+            end,
+            query_symbol=symbol,
+        )
+
+    def recover_history(
+        self,
+        symbol: str,
+        start: date,
+        end: date,
+    ) -> HistoricalRecoveryReport:
+        """Alias for recover_price_history."""
+        return self.recover_price_history(symbol, start, end)
 
     def _rows_to_price_bars(
         self,

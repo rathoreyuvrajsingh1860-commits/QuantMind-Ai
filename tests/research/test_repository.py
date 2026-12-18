@@ -347,3 +347,48 @@ def test_repository_updates_research_run_status():
 
     assert parameters[0] == "failed"
     assert parameters[3] == research_run_id
+
+
+def test_insert_evidence_redacts_sensitive_source_url():
+    evidence_id = uuid4()
+    source_id = uuid4()
+    research_run_id = uuid4()
+
+    cursor = MagicMock()
+    cursor.fetchall.return_value = [(evidence_id,)]
+
+    price = PriceBar(
+        symbol="RELIANCE:BSE",
+        date=date(2026, 9, 1),
+        open=Decimal(1490),
+        high=Decimal(1510),
+        low=Decimal(1480),
+        close=Decimal(1500),
+        volume=1000,
+        source="alpha_vantage",
+        source_url=(
+            "https://user:password@api.example.com/data"
+            "?symbol=RELIANCE&apikey=secret123&access_token=token456"
+        ),
+        retrieved_at=datetime.now(UTC),
+    )
+
+    result = ResearchRepository._insert_evidence(
+        cursor,
+        research_run_id=research_run_id,
+        research=make_research(),
+        prices=[price],
+        source_ids={"alpha_vantage": source_id},
+    )
+
+    assert result == [evidence_id]
+
+    parameters = cursor.execute.call_args.args[1]
+    stored_url = parameters[2]
+
+    assert "secret123" not in stored_url
+    assert "token456" not in stored_url
+    assert "password" not in stored_url
+    assert "[REDACTED]" in stored_url
+    assert "RELIANCE" in stored_url
+    assert "symbol=" in stored_url

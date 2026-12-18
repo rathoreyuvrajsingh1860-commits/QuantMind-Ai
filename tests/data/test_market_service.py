@@ -462,3 +462,68 @@ def test_market_service_refreshes_future_dated_cache_timestamp():
 
     mock_ingest.assert_called_once()
     assert result[0].close == Decimal(1290)
+
+
+def test_market_service_recover_price_history():
+    stored_rows = []
+    repository = FakeRepository(stored_rows)
+    data_service = FakeDataService()
+    service = MarketService(data_service, repository)
+
+    def fake_ingest(ds, symbol, start, end):
+        repository.stored_rows.append(
+            {
+                "date": date(2026, 9, 24),
+                "open": Decimal(1238),
+                "high": Decimal(1250),
+                "low": Decimal(1230),
+                "close": Decimal(1245),
+                "volume": 100000,
+                "adjusted_close": Decimal(1245),
+                "source": "fake_provider",
+                "retrieved_at": datetime.now(UTC),
+            }
+        )
+        return 1
+
+    with patch("src.data.recovery.ingest_price_history", side_effect=fake_ingest):
+        report = service.recover_price_history(
+            "RELIANCE:BSE",
+            date(2026, 9, 24),
+            date(2026, 9, 24),
+        )
+
+    assert report.status == "success"
+    assert report.newly_recovered_sessions == 1
+    assert report.recovered_dates == [date(2026, 9, 24)]
+
+    # Test alias recover_history
+    alias_report = service.recover_history(
+        "RELIANCE:BSE",
+        date(2026, 9, 24),
+        date(2026, 9, 24),
+    )
+    assert alias_report.status == "already_covered"
+
+
+def test_get_price_quality_report_is_read_only_and_does_not_ingest():
+    """Quality reporting must only inspect stored rows, never calling price ingestion or mutating DB."""
+    repository = FakeRepository()
+    data_service = FakeDataService()
+    service = MarketService(data_service, repository)
+
+    initial_price_history_calls = data_service.price_history_calls
+    initial_rows_count = len(repository.stored_rows)
+
+    with patch("src.data.market_service.ingest_price_history") as mock_ingest:
+        report = service.get_price_quality_report(
+            "RELIANCE:BSE",
+            date(2026, 9, 24),
+            date(2026, 9, 24),
+        )
+        assert mock_ingest.call_count == 0
+
+    assert data_service.price_history_calls == initial_price_history_calls
+    assert len(repository.stored_rows) == initial_rows_count
+    assert report["observation_count"] == 0
+    assert report["status"] == "no_data"

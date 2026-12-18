@@ -126,7 +126,11 @@ class MarketRepository:
 
             stored_dates = {row[0] for row in cursor.fetchall()}
 
-        expected_dates = get_expected_trading_dates(start, end, exchange)
+        expected_dates = get_expected_trading_dates(
+            start,
+            end,
+            exchange,
+        )
 
         return [value for value in expected_dates if value not in stored_dates]
 

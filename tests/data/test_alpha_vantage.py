@@ -1,6 +1,8 @@
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from src.data.providers.alpha_vantage import AlphaVantageProvider
 
 
@@ -308,3 +310,199 @@ def test_explicit_company_profile_preserves_canonical_symbol():
         assert bse.exchange == "BSE"
     finally:
         provider.close()
+
+
+def test_alpha_vantage_get_fundamentals_normalizes_all_endpoints():
+    from decimal import Decimal
+
+    from src.data.models import FundamentalMetric, FundamentalPeriod
+
+    provider = object.__new__(AlphaVantageProvider)
+
+    responses = {
+        "OVERVIEW": {
+            "Symbol": "RELIANCE.NSE",
+            "Currency": "INR",
+            "PERatio": "24.5",
+            "PriceToBookRatio": "2.1",
+            "ReturnOnEquityTTM": "0.15",
+            "OperatingMarginTTM": "0.12",
+            "ProfitMargin": "0.08",
+        },
+        "INCOME_STATEMENT": {
+            "annualReports": [
+                {
+                    "fiscalDateEnding": "2025-03-31",
+                    "reportedCurrency": "INR",
+                    "totalRevenue": "100000",
+                    "grossProfit": "40000",
+                    "operatingIncome": "20000",
+                    "netIncome": "12000",
+                    "reportedEPS": "85.50",
+                }
+            ],
+            "quarterlyReports": [
+                {
+                    "fiscalDateEnding": "2025-09-30",
+                    "reportedCurrency": "INR",
+                    "totalRevenue": "25000",
+                    "netIncome": "3000",
+                }
+            ],
+        },
+        "BALANCE_SHEET": {
+            "annualReports": [
+                {
+                    "fiscalDateEnding": "2025-03-31",
+                    "reportedCurrency": "INR",
+                    "totalAssets": "200000",
+                    "totalLiabilities": "120000",
+                    "totalShareholderEquity": "80000",
+                    "cashAndCashEquivalentsAtCarryingValue": "15000",
+                    "shortLongTermDebtTotal": "30000",
+                }
+            ],
+            "quarterlyReports": [],
+        },
+        "CASH_FLOW": {
+            "annualReports": [
+                {
+                    "fiscalDateEnding": "2025-03-31",
+                    "reportedCurrency": "INR",
+                    "operatingCashflow": "18000",
+                    "capitalExpenditures": "-5000",
+                    "freeCashFlow": "13000",
+                }
+            ],
+            "quarterlyReports": [],
+        },
+    }
+
+    def fake_request(params):
+        return responses[params["function"]]
+
+    with patch.object(provider, "_request", side_effect=fake_request) as mock_request:
+        report = provider.get_fundamentals("RELIANCE:NSE")
+
+    assert report.symbol == "RELIANCE:NSE"
+    assert report.provider == "alpha_vantage"
+    assert report.retrieved_at.tzinfo == UTC
+    assert mock_request.call_count == 4
+
+    revenue = [
+        item for item in report.observations
+        if item.metric == FundamentalMetric.REVENUE
+    ]
+    assert len(revenue) == 2
+    assert revenue[0].value == Decimal("100000")
+    assert revenue[0].period == FundamentalPeriod.ANNUAL
+    assert revenue[0].period_end.isoformat() == "2025-03-31"
+    assert revenue[0].currency == "INR"
+    assert revenue[0].fiscal_quarter is None
+    assert revenue[1].period == FundamentalPeriod.QUARTERLY
+    assert revenue[1].period_end.isoformat() == "2025-09-30"
+
+    assert any(
+        item.metric == FundamentalMetric.TOTAL_ASSETS
+        and item.value == Decimal("200000")
+        for item in report.observations
+    )
+    assert any(
+        item.metric == FundamentalMetric.OPERATING_CASH_FLOW
+        and item.value == Decimal("18000")
+        for item in report.observations
+    )
+    assert any(
+        item.metric == FundamentalMetric.PE_RATIO
+        and item.value == Decimal("24.5")
+        and item.period == FundamentalPeriod.TTM
+        for item in report.observations
+    )
+
+
+def test_alpha_vantage_fundamentals_skips_missing_and_invalid_values():
+    from src.data.models import FundamentalMetric
+
+    provider = object.__new__(AlphaVantageProvider)
+
+    responses = {
+        "OVERVIEW": {
+            "Symbol": "TCS",
+            "Currency": "INR",
+            "PERatio": "N/A",
+            "PriceToBookRatio": "not-a-number",
+        },
+        "INCOME_STATEMENT": {
+            "annualReports": [
+                {
+                    "fiscalDateEnding": "2025-03-31",
+                    "totalRevenue": "1000",
+                    "netIncome": "N/A",
+                    "grossProfit": "NaN",
+                },
+                {
+                    "fiscalDateEnding": "invalid-date",
+                    "totalRevenue": "2000",
+                },
+            ],
+            "quarterlyReports": [],
+        },
+        "BALANCE_SHEET": {"annualReports": [], "quarterlyReports": []},
+        "CASH_FLOW": {"annualReports": [], "quarterlyReports": []},
+    }
+
+    with patch.object(
+        provider,
+        "_request",
+        side_effect=lambda params: responses[params["function"]],
+    ):
+        report = provider.get_fundamentals("TCS")
+
+    assert len(report.observations) == 1
+    assert report.observations[0].metric == FundamentalMetric.REVENUE
+
+
+def test_alpha_vantage_fundamentals_uses_statement_currency():
+    provider = object.__new__(AlphaVantageProvider)
+
+    responses = {
+        "OVERVIEW": {
+            "Symbol": "ABC",
+            "Currency": "USD",
+        },
+        "INCOME_STATEMENT": {
+            "reportedCurrency": "INR",
+            "annualReports": [
+                {
+                    "fiscalDateEnding": "2025-03-31",
+                    "totalRevenue": "1000",
+                }
+            ],
+            "quarterlyReports": [],
+        },
+        "BALANCE_SHEET": {"annualReports": [], "quarterlyReports": []},
+        "CASH_FLOW": {"annualReports": [], "quarterlyReports": []},
+    }
+
+    with patch.object(
+        provider,
+        "_request",
+        side_effect=lambda params: responses[params["function"]],
+    ):
+        report = provider.get_fundamentals("ABC")
+
+    revenue = report.observations[0]
+    assert revenue.currency == "INR"
+    assert revenue.unit is None
+
+
+def test_alpha_vantage_fundamentals_rejects_missing_overview_symbol():
+    from src.data.errors import UnsupportedDataError
+
+    provider = object.__new__(AlphaVantageProvider)
+
+    with (
+        patch.object(provider, "_request", return_value={}),
+        pytest.raises(UnsupportedDataError, match="no company overview"),
+    ):
+        provider.get_fundamentals("UNKNOWN")

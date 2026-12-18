@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 from datetime import date, datetime
 from enum import StrEnum
 
-from src.data.models import CompanyProfile, NewsArticle, PriceBar
+from src.data.models import CompanyProfile, FundamentalsReport, NewsArticle, PriceBar
 
 
 class DataCapability(StrEnum):
@@ -12,6 +12,7 @@ class DataCapability(StrEnum):
     COMPANY_PROFILE = "company_profile"
     PRICE_HISTORY = "price_history"
     NEWS = "news"
+    FUNDAMENTALS = "fundamentals"
 
 
 class FinancialDataProvider(ABC):
@@ -39,6 +40,13 @@ class FinancialDataProvider(ABC):
         end: date,
     ) -> list[PriceBar]:
         raise NotImplementedError
+
+
+    def get_fundamentals(self, symbol: str) -> FundamentalsReport:
+        """Return normalized financial fundamentals for a company."""
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support fundamentals"
+        )
 
     @abstractmethod
     def get_news(

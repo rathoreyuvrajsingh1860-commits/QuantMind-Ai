@@ -7,7 +7,12 @@ from src.data.base import (
     FinancialDataProvider,
 )
 from src.data.errors import is_fallback_eligible
-from src.data.models import CompanyProfile, NewsArticle, PriceBar
+from src.data.models import (
+    CompanyProfile,
+    FundamentalsReport,
+    NewsArticle,
+    PriceBar,
+)
 from src.data.providers.alpha_vantage import AlphaVantageProvider
 from src.data.providers.twelve_data import TwelveDataProvider
 from src.data.providers.yahoo_finance import YahooFinanceProvider
@@ -285,6 +290,31 @@ class DataService:
             ),
             "price_history",
         )
+
+    def get_fundamentals(self, symbol: str) -> FundamentalsReport:
+        """Retrieve normalized fundamentals with configured provider fallback."""
+        normalized_symbol = symbol.strip()
+        if not normalized_symbol:
+            raise ValueError("Symbol cannot be empty")
+
+        report = self._execute_with_fallback(
+            DataCapability.FUNDAMENTALS,
+            lambda provider: provider.get_fundamentals(normalized_symbol),
+            "get_fundamentals",
+        )
+
+        if not isinstance(report, FundamentalsReport):
+            raise TypeError("Provider returned an invalid fundamentals report")
+
+        if report.symbol.strip().casefold() != normalized_symbol.casefold():
+            raise ValueError(
+                "Fundamentals provider returned data for a different symbol"
+            )
+
+        if not report.provider.strip():
+            raise ValueError("Fundamentals report must identify its provider")
+
+        return report
 
     def get_news(
         self,

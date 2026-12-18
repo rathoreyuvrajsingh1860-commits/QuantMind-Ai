@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     financial_data_provider_fallbacks: str = ""
 
     market_data_freshness_hours: int = 24
+    recovery_max_range_days: int = 1826
+    recovery_rate_limit_requests: int = 10
+    recovery_rate_limit_window_seconds: int = 60
 
     secret_key: str = ""
 

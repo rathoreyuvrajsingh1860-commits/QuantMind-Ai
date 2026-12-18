@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 
 from src.ai.models import AIResearchResult
 from src.data.models import PriceBar
+from src.evidence.url_sanitization import redact_source_url
 from src.research.models import ResearchResult
 from src.storage.database import get_connection
 from src.verification.models import VerificationResult
@@ -610,7 +611,7 @@ class ResearchRepository:
                 [
                     source_id,
                     (f"{research.entity.symbol} market data {bar.date.isoformat()}"),
-                    (bar.source_url),
+                    redact_source_url(bar.source_url),
                     (
                         f"Daily market observation for "
                         f"{research.entity.symbol} on "
